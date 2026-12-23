@@ -1,0 +1,19 @@
+[package]
+name = "my-strategy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Tracks qtrade's dev branch -- this is a fast-moving project and things
+# are expected to change under you. If you need a stable, unmoving
+# target for your own project, pin to a specific commit instead:
+#   qtrade = { git = "https://github.com/RmoneyQuant/QTrade", rev = "<commit-sha>" }
+# or a tag, once tags exist:
+#   qtrade = { git = "https://github.com/RmoneyQuant/QTrade", tag = "v0.1.0" }
+# No GitHub access from this machine: use the QTrade copy on the NAS (dev branch, 2026-11-09).
+# Switch back to this line once GitHub works:
+# qtrade = { git = "https://github.com/RmoneyQuant/QTrade", branch = "dev" }
+qtrade = { git = "file:///nas/Quant_data/imported_repo_from_github/imported_repo_from_github/QTrade", rev = "0e5b66024c4b942b27be3891683fbd6795e7435c" }
+
+# For the log lines in docs/write_strategy.md section 10 (`tracing::info!`).
+tracing = "0.1"

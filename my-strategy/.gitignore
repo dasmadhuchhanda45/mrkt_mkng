@@ -1,0 +1,17 @@
+# Build artifacts -- Cargo.lock is deliberately NOT ignored: this
+# generates a binary/application project, and Rust's own convention is
+# that binaries commit their lockfile (reproducible builds), unlike
+# libraries.
+/target/
+
+# Every backtest run's own output -- logs/qtrade/<timestamp>/ (see
+# write_strategy.md §15). Generated every run, never source.
+/logs/
+
+# Editor/OS cruft
+.DS_Store
+*.swp
+
+# qtrade's local copy of a day's market data (feed cache), rebuilt on demand.
+# Large; never source.
+.qtrade_cache/

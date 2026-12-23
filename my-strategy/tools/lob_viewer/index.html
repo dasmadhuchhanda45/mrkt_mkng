@@ -1,0 +1,755 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>qtrade LOB Viewer</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1320;
+    --panel: #171d2e;
+    --border: #384062;
+    --ink: #e7ebf7;
+    --muted: #8992ac;
+    --bid: #46c2d9;
+    --bid-fill: #12303a;
+    --ask: #e2584f;
+    --ask-fill: #2c1615;
+    --accent: #e3a83b;
+    --own: #3ddc84;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+    padding: 16px;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); font-size: 12.5px; margin: 0 0 16px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+  label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 3px; }
+  input[type=file], input[type=text], select {
+    background: #0f1320;
+    color: var(--ink);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 8px;
+    font-size: 13px;
+    font-family: inherit;
+  }
+  input[type=text] { width: 170px; }
+  button {
+    background: var(--accent);
+    color: #1a1406;
+    border: none;
+    border-radius: 5px;
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.4; cursor: default; }
+  .status { font-size: 12px; color: var(--muted); margin-top: 8px; white-space: pre-wrap; font-family: Consolas, "SF Mono", Menlo, monospace; }
+  .charts { display: flex; gap: 14px; flex-wrap: wrap; }
+  .chart-box { flex: 1 1 420px; min-width: 320px; }
+  .chart-title { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+  .chart-title .venue-tag { color: var(--muted); font-weight: 400; }
+  svg { display: block; background: #0c0f1a; }
+  .chart-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+  .seek-row { display: flex; align-items: center; gap: 10px; }
+  input[type=range] { flex: 1; }
+  .now-line { font-family: Consolas, "SF Mono", Menlo, monospace; font-size: 12px; color: var(--muted); }
+  .legend { font-size: 11.5px; color: var(--muted); display: flex; gap: 16px; margin-top: 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .empty-note { color: var(--muted); font-size: 12px; padding: 30px; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>qtrade LOB Viewer</h1>
+<p class="subtitle">Compares Cache's book (what a strategy saw) against SimExchange's book (the venue's true state) for one instrument at a time, at any scrubbed moment. Recorded only by <code>[run] mode = "research"</code> runs -- see <code>lob_recorder.rs</code>.</p>
+
+<div class="panel">
+  <div class="row">
+    <div>
+      <label for="cacheUrl">cache.parquet -- server path/URL</label>
+      <input type="text" id="cacheUrl" placeholder="/logs/qtrade/2026.../lob/cache.parquet" size="38">
+    </div>
+    <div>
+      <label for="simUrl">sim.parquet -- server path/URL</label>
+      <input type="text" id="simUrl" placeholder="/logs/qtrade/2026.../lob/sim.parquet" size="38">
+    </div>
+    <div>
+      <label>&nbsp;</label>
+      <button id="loadUrlBtn">Load from server</button>
+    </div>
+  </div>
+  <div class="row" style="margin-top:10px;">
+    <div>
+      <label for="cacheFile">...or pick local files instead (only works if this browser and the parquet files are on the same machine)</label>
+      <input type="file" id="cacheFile" accept=".parquet">
+      <input type="file" id="simFile" accept=".parquet">
+      <button id="loadFileBtn">Load picked files</button>
+    </div>
+  </div>
+  <div class="row" style="margin-top:10px;">
+    <div>
+      <label for="instrumentSelect">Instrument</label>
+      <select id="instrumentSelect" disabled></select>
+    </div>
+    <div>
+      <label for="startTime">Start time (ns, blank = earliest)</label>
+      <input type="text" id="startTime" placeholder="e.g. 1755743400000000000">
+    </div>
+    <div>
+      <label for="endTime">End time (ns, blank = latest)</label>
+      <input type="text" id="endTime" placeholder="e.g. 1755743500000000000">
+    </div>
+    <div>
+      <label>&nbsp;</label>
+      <button id="applyRangeBtn" disabled>Apply range</button>
+    </div>
+  </div>
+  <div class="status" id="status">If you're on this page through an SSH port-forward (browser on one machine, files on another), use "Load from server" -- the file pickers below it can only ever see files local to the browser itself, never the remote machine, no matter how this page got here. Served over a bare file:// URL, most browsers also block the ES-module import this page uses -- run a tiny local server instead (see this tool's own README) and open it via http://localhost:8000/. Loading is two steps: first an index pass (timestamp + instrument only, fast even at millions of rows), then "Apply range" materializes just the window you pick -- a full day's recording is too big to load whole into a browser tab at once.</div>
+</div>
+
+<div class="panel">
+  <div class="seek-row">
+    <button id="prevBtn" disabled title="Step back one recorded change">&larr; Prev</button>
+    <span class="now-line" id="seekLabel">--</span>
+    <input type="range" id="seekBar" min="0" max="0" value="0" step="1" disabled>
+    <span class="now-line" id="seekCount">0 / 0</span>
+    <button id="nextBtn" disabled title="Step forward one recorded change">Next &rarr;</button>
+  </div>
+  <div class="legend">
+    <span><span class="swatch" style="background:var(--bid)"></span> bid</span>
+    <span><span class="swatch" style="background:var(--ask)"></span> ask</span>
+    <span><span class="swatch" style="background:var(--own)"></span> our own resting order (SimExchange panel only -- never Cache, never real in live trading; see this page's own README)</span>
+    <span>mid-price / spread annotated per panel -- each block = 1 lot</span>
+  </div>
+  <div class="row" style="margin-top:10px;">
+    <div>
+      <label style="display:inline-flex;align-items:center;gap:6px;">
+        <input type="checkbox" id="arrivalTimeCheckbox" style="margin:0;">
+        SimExchange panel: show order-arrival time instead of current time
+      </label>
+    </div>
+    <div>
+      <label for="outboundLatencyNs">outbound latency (ns)</label>
+      <input type="text" id="outboundLatencyNs" value="0" style="width:110px;">
+    </div>
+    <div class="now-line" id="latencySource" style="align-self:end;padding-bottom:6px;">no run_meta.json loaded -- enter the value from this run's own config by hand, or use "Load from server" (auto-fills it)</div>
+  </div>
+</div>
+
+<div class="charts">
+  <div class="chart-box">
+    <div class="chart-title">Cache <span class="venue-tag">-- what the strategy's ctx.book() actually saw</span></div>
+    <div class="now-line" id="cacheAsOf"></div>
+    <div class="chart-scroll"><svg id="cacheSvg" width="560" height="320" viewBox="0 0 560 320"></svg></div>
+  </div>
+  <div class="chart-box">
+    <div class="chart-title" id="simPanelTitle">SimExchange <span class="venue-tag">-- the venue's true book, ctx.venue_book_for_debug() only</span></div>
+    <div class="now-line" id="simAsOf"></div>
+    <div class="chart-scroll"><svg id="simSvg" width="560" height="320" viewBox="0 0 560 320"></svg></div>
+  </div>
+</div>
+
+<script type="module">
+import { parquetReadObjects, asyncBufferFromUrl } from './hyparquet/hyparquet.js';
+
+const DEPTH_LEVELS = 5; // matches lob_recorder.rs's own DEPTH_LEVELS
+
+const el = (id) => document.getElementById(id);
+const statusEl = el('status');
+const setStatus = (msg) => { statusEl.textContent = msg; };
+
+/** Every INT64 Parquet column can come back from a JS reader as either a
+ *  native BigInt or a `number` (implementation detail, not guaranteed by
+ *  this page's own code) -- normalized once, right after load, so
+ *  nothing downstream has to guard against both. `timestamp_ns` stays a
+ *  BigInt (real ns-epoch values exceed 2^53, `Number`'s exact-integer
+ *  range -- rounding two genuinely different close timestamps onto the
+ *  same `Number` would silently merge two distinct scrub positions).
+ *  Every other numeric field (`seq`, price/qty) safely fits in
+ *  `Number` for any real market value this project produces, so those
+ *  are normalized to plain numbers for simpler arithmetic everywhere
+ *  else in this file. `NO_LEVEL_THRESHOLD` below (not an exact sentinel
+ *  match) is what makes this safe even though i64::MIN itself doesn't
+ *  survive the `Number` conversion exactly -- it only has to land far
+ *  below any real price/qty, which it always will.
+ */
+function toBigInt(v) {
+  return typeof v === 'bigint' ? v : BigInt(Math.trunc(v));
+}
+function toNumber(v) {
+  return typeof v === 'bigint' ? Number(v) : v;
+}
+/** `cause`/`bid{i}_fifo`/`ask{i}_fifo` are 2026-09-17/18 additions to
+ *  `lob_recorder.rs`'s own schema -- a Parquet file recorded before that
+ *  change simply doesn't have these columns, and hyparquet hands back
+ *  `undefined` for a column that isn't there rather than erroring. `??`
+ *  everywhere below turns that into an honest "we don't know" default
+ *  (no cause text, empty FIFO string -- `parseFifo` already treats that
+ *  as "no breakdown available," see its own doc comment) instead of
+ *  `undefined` silently propagating into the chart. */
+function normalizeRow(row) {
+  const out = { instrument: row.instrument, venue: row.venue, currency: row.currency, side: row.side };
+  out.timestamp_ns = toBigInt(row.timestamp_ns);
+  out.seq = toNumber(row.seq);
+  out.cause = row.cause ?? '(no cause recorded -- this file predates that column)';
+  for (let i = 0; i < DEPTH_LEVELS; i++) {
+    out[`bid${i}_price`] = toNumber(row[`bid${i}_price`]);
+    out[`bid${i}_qty`] = toNumber(row[`bid${i}_qty`]);
+    out[`ask${i}_price`] = toNumber(row[`ask${i}_price`]);
+    out[`ask${i}_qty`] = toNumber(row[`ask${i}_qty`]);
+    out[`bid${i}_fifo`] = row[`bid${i}_fifo`] ?? '';
+    out[`ask${i}_fifo`] = row[`ask${i}_fifo`] ?? '';
+  }
+  return out;
+}
+
+function humanPrice(raw, currency) {
+  return /^usd$/i.test(currency) ? raw / 100 : raw / 100_000_000;
+}
+function humanQty(raw, currency) {
+  return /^usd$/i.test(currency) ? raw : raw / 10_000;
+}
+function currencySymbol(currency) {
+  return /^usd$/i.test(currency) ? '$' : 'Rs';
+}
+
+/** `lob_recorder.rs`'s own "no level here" sentinel is `i64::MIN`
+ *  (~-9.2e18); no real price or qty is ever anywhere near this after
+ *  `toNumber`'s conversion, so a generous threshold is exact in
+ *  practice without needing to match the sentinel bit-for-bit. */
+const NO_LEVEL_THRESHOLD = -1e15;
+function isRealLevel(priceRaw) {
+  return priceRaw > NO_LEVEL_THRESHOLD;
+}
+
+/** Parses a `bid{i}_fifo`/`ask{i}_fifo` cell -- `"qty1,qty2*,..."`, front
+ *  (would fill first) to back, a trailing `*` marking a slot that's ours
+ *  (`lob_recorder.rs`'s own `LobRow::bid_fifo` doc comment has the full
+ *  format). Empty string -- a Cache row (never has this data, D10), a
+ *  level past the real FIFO data, or a file recorded before this column
+ *  existed -- yields `[]`; `blockColumn` falls back to one plain
+ *  (nothing highlighted) block run in that case. Real raw-unit
+ *  quantities, converted with the same `humanQty` every other qty on
+ *  this page goes through. */
+function parseFifo(fifoStr, currency) {
+  if (!fifoStr) return [];
+  return fifoStr
+    .split(',')
+    .filter((s) => s.length > 0)
+    .map((tok) => {
+      const isOwn = tok.endsWith('*');
+      const raw = Number(isOwn ? tok.slice(0, -1) : tok);
+      return { qty: humanQty(raw, currency), isOwn };
+    });
+}
+
+function levelsOf(row, side) {
+  const out = [];
+  for (let i = 0; i < DEPTH_LEVELS; i++) {
+    const price = row[`${side}${i}_price`];
+    const qty = row[`${side}${i}_qty`];
+    const fifo = row[`${side}${i}_fifo`];
+    if (isRealLevel(price)) out.push({ price, qty, fifo });
+  }
+  return out;
+}
+
+/** Two-phase load -- the fix for the real "Out of Memory" tab crash a
+ *  ~2 million combined-row full day produced under the naive "read every
+ *  column of every row into a JS object, then filter" approach this page
+ *  started with. Phase 1 (here): read only `timestamp_ns`+`instrument`
+ *  for *every* row -- ~8 bytes + a short string each, not ~25 columns'
+ *  worth -- cheap even at millions of rows, and gives a real, sorted
+ *  (rows are written in dispatch order, which is non-decreasing
+ *  simulated time by construction -- `Scheduler`'s own "time only moves
+ *  forward" invariant) row-index -> timestamp map. Phase 2
+ *  (`applyRange`) binary-searches that map for the user's chosen time
+ *  window *before* ever materializing a full row, then reads only that
+ *  `rowStart..rowEnd` slice with every column -- hyparquet's own
+ *  `rowStart`/`rowEnd` options (`read.js`), confirmed against its real
+ *  source rather than assumed. */
+function buildFileAsyncBuffer(file) {
+  return file.arrayBuffer().then((buf) => ({ byteLength: buf.byteLength, async slice(start, end) { return buf.slice(start, end); } }));
+}
+
+async function loadLightIndex(asyncBuffer) {
+  const rows = await parquetReadObjects({ file: asyncBuffer, columns: ['timestamp_ns', 'instrument'], rowFormat: 'object' });
+  return rows.map((r) => ({ timestamp_ns: toBigInt(r.timestamp_ns), instrument: r.instrument }));
+}
+
+/** { cache: { asyncBuffer, rows: [{timestamp_ns, instrument}, ...] } , sim: {...} } */
+let index = null;
+
+async function afterIndexLoaded() {
+  const cacheN = index.cache.rows.length, simN = index.sim.rows.length;
+  const allTs = [];
+  if (cacheN) allTs.push(index.cache.rows[0].timestamp_ns, index.cache.rows[cacheN - 1].timestamp_ns);
+  if (simN) allTs.push(index.sim.rows[0].timestamp_ns, index.sim.rows[simN - 1].timestamp_ns);
+  const minTs = allTs.length ? allTs.reduce((a, b) => (a < b ? a : b)) : null;
+  const maxTs = allTs.length ? allTs.reduce((a, b) => (a > b ? a : b)) : null;
+  const range = minTs !== null ? `Real range: t=${minTs} .. t=${maxTs}. ` : '';
+  setStatus(`Indexed ${cacheN} cache row(s), ${simN} sim row(s) (timestamp + instrument only so far -- nothing else materialized yet). ${range}Pick an instrument, optionally narrow the time range, then Apply range.`);
+  populateInstruments();
+}
+
+/** `run_meta.json` sits alongside the Parquet files in the same `lob/`
+ *  directory (`lob_recorder::write_run_meta`'s own doc comment) --
+ *  derived here from `cacheUrl`'s own directory rather than asked for
+ *  separately, so there's one fewer field to fill in by hand. Silent,
+ *  best-effort: a missing/unreachable `run_meta.json` (an older run, or
+ *  the file picker path, which has no directory to derive from at all)
+ *  just leaves the latency field at its current value -- never a hard
+ *  error over an optional convenience. */
+async function tryAutoFillLatency(cacheUrl) {
+  const dir = cacheUrl.slice(0, cacheUrl.lastIndexOf('/') + 1);
+  try {
+    const resp = await fetch(dir + 'run_meta.json');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const meta = await resp.json();
+    if (typeof meta.order_outbound_latency_ns === 'number') {
+      el('outboundLatencyNs').value = String(meta.order_outbound_latency_ns);
+      el('latencySource').textContent = `from ${dir}run_meta.json -- this run's own configured order_outbound_latency_ns (edit freely to explore a different value)`;
+    }
+  } catch (e) {
+    el('latencySource').textContent = `no run_meta.json found at ${dir}run_meta.json (${e.message}) -- enter the value from this run's own config by hand if you want it`;
+  }
+}
+
+el('loadUrlBtn').addEventListener('click', async () => {
+  const cacheUrl = el('cacheUrl').value.trim();
+  const simUrl = el('simUrl').value.trim();
+  if (!cacheUrl || !simUrl) {
+    setStatus('Enter both server paths first -- e.g. /logs/qtrade/<timestamp>/lob/cache.parquet, relative to wherever this page itself is being served from.');
+    return;
+  }
+  setStatus('Indexing from server (timestamp + instrument only -- fast even for a big file)...');
+  try {
+    const [cacheBuf, simBuf] = await Promise.all([asyncBufferFromUrl({ url: cacheUrl }), asyncBufferFromUrl({ url: simUrl })]);
+    const [cacheRows, simRows] = await Promise.all([loadLightIndex(cacheBuf), loadLightIndex(simBuf)]);
+    index = { cache: { asyncBuffer: cacheBuf, rows: cacheRows }, sim: { asyncBuffer: simBuf, rows: simRows } };
+    await afterIndexLoaded();
+    await tryAutoFillLatency(cacheUrl);
+  } catch (e) {
+    setStatus('Failed to fetch: ' + e.message + '\nCheck the path is correct and relative to this page\'s own server root (open it directly in a new tab to confirm it 404s or downloads).');
+    console.error(e);
+  }
+});
+
+el('loadFileBtn').addEventListener('click', async () => {
+  const cacheFile = el('cacheFile').files[0];
+  const simFile = el('simFile').files[0];
+  if (!cacheFile || !simFile) {
+    setStatus('Pick both cache.parquet and sim.parquet first.');
+    return;
+  }
+  setStatus('Indexing picked files (timestamp + instrument only -- fast even for a big file)...');
+  try {
+    const [cacheBuf, simBuf] = await Promise.all([buildFileAsyncBuffer(cacheFile), buildFileAsyncBuffer(simFile)]);
+    const [cacheRows, simRows] = await Promise.all([loadLightIndex(cacheBuf), loadLightIndex(simBuf)]);
+    index = { cache: { asyncBuffer: cacheBuf, rows: cacheRows }, sim: { asyncBuffer: simBuf, rows: simRows } };
+    await afterIndexLoaded();
+  } catch (e) {
+    setStatus('Failed to load: ' + e.message + '\nIf you opened this page directly (file://), your browser likely blocked the module import -- see the note above.');
+    console.error(e);
+  }
+});
+
+function populateInstruments() {
+  const names = new Set();
+  for (const r of index.cache.rows) names.add(r.instrument);
+  for (const r of index.sim.rows) names.add(r.instrument);
+  const sel = el('instrumentSelect');
+  sel.innerHTML = '';
+  for (const name of [...names].sort()) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  sel.disabled = names.size === 0;
+  el('applyRangeBtn').disabled = names.size === 0;
+}
+
+el('applyRangeBtn').addEventListener('click', applyRange);
+
+/** Binary search over an index array (sorted, non-decreasing
+ *  `timestamp_ns`) for the row-index bounds `[lo, hi)` covering
+ *  `[start, end]` (either may be `null` for "unbounded"). Real row
+ *  indices into the underlying Parquet file -- exactly what
+ *  `parquetReadObjects`'s own `rowStart`/`rowEnd` options want. */
+function rowBoundsFor(rows, start, end) {
+  const lowerBound = (ts) => {
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (rows[mid].timestamp_ns < ts) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+  };
+  const upperBound = (ts) => {
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (rows[mid].timestamp_ns <= ts) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+  };
+  const rowStart = start !== null ? lowerBound(start) : 0;
+  const rowEnd = end !== null ? upperBound(end) : rows.length;
+  return { rowStart, rowEnd };
+}
+
+/** The unified time axis for the currently selected instrument + range:
+ *  the sorted union of every distinct timestamp either table has for it.
+ *  Scrubbing this axis, not two independent row-index scrubbers, is what
+ *  makes the real recorder_ts lag between the two books visible -- see
+ *  lob_recorder.rs's own header. */
+let axis = [];
+let cacheForInstrument = [];
+let simForInstrument = [];
+
+/** Rows above this, about to be materialized in one go (every column,
+ *  not just the light index's two), get a confirmation prompt first --
+ *  cheap insurance against re-triggering the exact "Out of Memory" crash
+ *  this two-phase design exists to prevent, if someone leaves both time
+ *  fields blank on a huge file. Not a hard cap -- the user can still
+ *  proceed; this only stops it from happening silently. */
+const MATERIALIZE_WARN_THRESHOLD = 150_000;
+
+async function applyRange() {
+  const instrument = el('instrumentSelect').value;
+  const startRaw = el('startTime').value.trim();
+  const endRaw = el('endTime').value.trim();
+  const start = startRaw ? BigInt(startRaw) : null;
+  const end = endRaw ? BigInt(endRaw) : null;
+
+  const cacheBounds = rowBoundsFor(index.cache.rows, start, end);
+  const simBounds = rowBoundsFor(index.sim.rows, start, end);
+  const totalRows = (cacheBounds.rowEnd - cacheBounds.rowStart) + (simBounds.rowEnd - simBounds.rowStart);
+
+  if (totalRows > MATERIALIZE_WARN_THRESHOLD) {
+    const proceed = confirm(`This range covers ${totalRows.toLocaleString()} rows across both files (every column, not just timestamp/instrument) -- this may be slow or exhaust browser memory on a large enough window. Narrow the start/end time first if you can. Proceed anyway?`);
+    if (!proceed) {
+      setStatus(`Cancelled -- ${totalRows.toLocaleString()} rows was over the ${MATERIALIZE_WARN_THRESHOLD.toLocaleString()}-row warning threshold. Narrow the time range and try again.`);
+      return;
+    }
+  }
+
+  setStatus(`Materializing ${totalRows.toLocaleString()} row(s) for this window...`);
+  const [cacheRowsRaw, simRowsRaw] = await Promise.all([
+    cacheBounds.rowEnd > cacheBounds.rowStart ? parquetReadObjects({ file: index.cache.asyncBuffer, rowStart: cacheBounds.rowStart, rowEnd: cacheBounds.rowEnd, rowFormat: 'object' }) : [],
+    simBounds.rowEnd > simBounds.rowStart ? parquetReadObjects({ file: index.sim.asyncBuffer, rowStart: simBounds.rowStart, rowEnd: simBounds.rowEnd, rowFormat: 'object' }) : [],
+  ]);
+
+  cacheForInstrument = cacheRowsRaw.map(normalizeRow).filter((r) => r.instrument === instrument);
+  simForInstrument = simRowsRaw.map(normalizeRow).filter((r) => r.instrument === instrument);
+
+  const axisSet = new Set();
+  for (const r of cacheForInstrument) axisSet.add(r.timestamp_ns);
+  for (const r of simForInstrument) axisSet.add(r.timestamp_ns);
+  axis = [...axisSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const bar = el('seekBar');
+  bar.min = 0;
+  bar.max = Math.max(0, axis.length - 1);
+  bar.value = 0;
+  bar.disabled = axis.length === 0;
+  el('prevBtn').disabled = axis.length === 0;
+  el('nextBtn').disabled = axis.length === 0;
+
+  if (axis.length === 0) {
+    setStatus(`No rows for ${instrument} in that range (window covered ${totalRows.toLocaleString()} row(s) across both files, none matched this instrument).`);
+    renderEmpty();
+    return;
+  }
+  setStatus(`${instrument}: ${cacheForInstrument.length} cache row(s), ${simForInstrument.length} sim row(s), ${axis.length} scrub position(s).`);
+  renderAt(0);
+}
+
+el('seekBar').addEventListener('input', (e) => renderAt(Number(e.target.value)));
+
+/** One recorded change at a time -- dragging the range slider itself
+ *  jumps in bigger, imprecise steps depending on how wide it's rendered;
+ *  these move exactly one axis position, clamped at either end. */
+function stepAxis(delta) {
+  if (!axis.length) return;
+  const next = Math.min(axis.length - 1, Math.max(0, currentAxisIdx + delta));
+  el('seekBar').value = String(next);
+  renderAt(next);
+}
+el('prevBtn').addEventListener('click', () => stepAxis(-1));
+el('nextBtn').addEventListener('click', () => stepAxis(1));
+
+/** Most recent row at or before `ts` -- binary search over an
+ *  already-sorted (by timestamp_ns) array. */
+function mostRecentAtOrBefore(rows, ts) {
+  let lo = 0, hi = rows.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].timestamp_ns <= ts) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+  }
+  return ans >= 0 ? rows[ans] : null;
+}
+
+function fmtIst(nsBigInt) {
+  const ms = Number(nsBigInt / 1_000_000n);
+  const d = new Date(ms + 5.5 * 3600 * 1000); // IST offset, matching logging.rs's own fmt_ist convention
+  return d.toISOString().replace('T', ' ').slice(0, 23) + ' IST';
+}
+
+/** Index of the last-rendered seek position -- kept so the arrival-time
+ *  checkbox/latency input can re-render "in place" when toggled or
+ *  edited, without needing to re-derive it from the slider each time. */
+let currentAxisIdx = 0;
+
+function renderAt(axisIdx) {
+  currentAxisIdx = axisIdx;
+  const ts = axis[axisIdx];
+  el('seekLabel').textContent = `t=${ts} (${fmtIst(ts)})`;
+  el('seekCount').textContent = `${axisIdx + 1} / ${axis.length}`;
+
+  const cacheRow = mostRecentAtOrBefore(cacheForInstrument, ts);
+  el('cacheAsOf').textContent = asOfCaption(cacheRow, ts);
+
+  // SimExchange panel: "current time" (ts, same as Cache) by default, or
+  // "order-arrival time" (ts + outbound latency) when the checkbox is on
+  // -- the real gap this exists to show: the book that actually decided
+  // a fill's outcome is the one at *arrival*, not at the instant the
+  // strategy called ctx.submit(). See this page's own README / §5.9 and
+  // §13.8 of docs/strategy-writing/write_strategy.md for the full reasoning.
+  const useArrival = el('arrivalTimeCheckbox').checked;
+  let simTs = ts;
+  let simLabel = 'SimExchange <span class="venue-tag">-- the venue\'s true book, ctx.venue_book_for_debug() only</span>';
+  if (useArrival) {
+    const latencyRaw = el('outboundLatencyNs').value.trim();
+    let latencyNs = 0n;
+    try {
+      latencyNs = latencyRaw ? BigInt(latencyRaw) : 0n;
+    } catch {
+      latencyNs = 0n;
+    }
+    simTs = ts + latencyNs;
+    simLabel = `SimExchange @ order-arrival time <span class="venue-tag">-- t+${latencyNs}ns, when the order actually became live, not when it was submitted</span>`;
+  }
+  el('simPanelTitle').innerHTML = simLabel;
+  const simRow = mostRecentAtOrBefore(simForInstrument, simTs);
+  el('simAsOf').textContent = asOfCaption(simRow, simTs);
+
+  renderChart(el('cacheSvg'), cacheRow, false);
+  renderChart(el('simSvg'), simRow, true);
+}
+
+/** Each panel resolves its own row independently via
+ *  `mostRecentAtOrBefore`, so cache and sim will very often show
+ *  different real timestamps at the same seek position -- this makes
+ *  that visible instead of leaving it implicit. `lookupTs` is the time
+ *  that panel actually searched for (== the seek position for Cache,
+ *  == seek + outbound latency for SimExchange when the arrival-time
+ *  checkbox is on). Also names the real message that produced *this*
+ *  row (`lob_recorder.rs`'s own `cause` column, 2026-09-17) -- was it an
+ *  OrderAdd, a Trade, a mass delete, and so on. */
+function asOfCaption(row, lookupTs) {
+  if (!row) return 'no snapshot yet at this time';
+  const behindNs = lookupTs - row.timestamp_ns;
+  const behind = behindNs === 0n ? 'exactly at seek time' : `${behindNs.toLocaleString()}ns behind seek`;
+  return `as of t=${row.timestamp_ns} (${fmtIst(row.timestamp_ns)}) -- ${behind} -- caused by: ${row.cause}`;
+}
+
+el('arrivalTimeCheckbox').addEventListener('change', () => { if (axis.length) renderAt(currentAxisIdx); });
+el('outboundLatencyNs').addEventListener('input', () => { if (axis.length && el('arrivalTimeCheckbox').checked) renderAt(currentAxisIdx); });
+
+/** Every level gets this many horizontal pixels, always -- see
+ *  `renderChart`'s own header for why (2026-09-18, replacing a
+ *  price-linear scale that overlapped labels on a wide real spread).
+ *  `MIN_CHART_W`: the floor a chart never shrinks below even with very
+ *  few levels, so a quiet book doesn't render as a tiny sliver. */
+const SLOT_W = 92;
+const MIN_CHART_W = 560;
+
+/** Sets an SVG's own real pixel size for this render -- `width`/`height`
+ *  attributes plus a matching `viewBox`, no `preserveAspectRatio`
+ *  stretch (removed along with the fixed-600-wide canvas): the point of
+ *  `SLOT_W`-per-level sizing is that a pixel is a pixel, so a chart
+ *  wider than its `.chart-scroll` container scrolls instead of being
+ *  squeezed back down to fit. */
+function setChartSize(svg, w, h) {
+  svg.setAttribute('width', w);
+  svg.setAttribute('height', h);
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+}
+
+function renderEmpty() {
+  for (const svg of [el('cacheSvg'), el('simSvg')]) {
+    setChartSize(svg, MIN_CHART_W, 320);
+    svg.innerHTML = `<text x="${MIN_CHART_W / 2}" y="160" fill="#8992ac" font-size="13" text-anchor="middle">no data</text>`;
+  }
+  el('cacheAsOf').textContent = '';
+  el('simAsOf').textContent = '';
+}
+
+/** Fixed-size unit blocks, not a continuously-scaled bar -- 2026-09-17,
+ *  "a bar with 5 qty should show 5 blocks & 10 qty should show 10
+ *  blocks." `pitch` (block height + gap) is shared across every level in
+ *  one chart, so block *count* stays a true, comparable measure of lots
+ *  everywhere in the panel -- computed once per render from the largest
+ *  quantity actually shown, clamped to [MIN_PITCH, MAX_PITCH] so a
+ *  single big level can't crush every other level's blocks down to
+ *  nothing, and a chart with only small quantities doesn't render
+ *  oversized blobs either. If even `MIN_PITCH` doesn't fit every block
+ *  of the tallest level in the available space, that one level's blocks
+ *  are capped and labelled "+N more" -- an honest cutoff, not a silent
+ *  shrink past legibility. */
+const MIN_PITCH = 2.2;
+const MAX_PITCH = 9;
+const BLOCK_GAP = 1;
+
+function blockColumn(cx, barW, baseY, direction, totalQty, fifoSlots, pitch, availablePx, fillColor, strokeColor) {
+  const totalBlocks = Math.max(0, Math.round(totalQty));
+  const maxBlocksThatFit = Math.max(0, Math.floor(availablePx / pitch));
+
+  // The real FIFO, expanded to one owner-flag per block, in true queue
+  // order -- front of the real queue (would fill first, `fifo_sequence_at`'s
+  // own front-to-back convention) drawn nearest the mid-price line, same
+  // as every other level. Falls back to an all-"not ours" run when
+  // there's no FIFO breakdown at all (Cache panel, D10 -- it never has
+  // this; or a file recorded before this column existed).
+  let ownFlags = [];
+  for (const slot of fifoSlots) {
+    const n = Math.max(0, Math.round(slot.qty));
+    for (let i = 0; i < n; i++) ownFlags.push(slot.isOwn);
+  }
+  if (ownFlags.length === 0) ownFlags = new Array(totalBlocks).fill(false);
+
+  const drawnBlocks = Math.min(totalBlocks, ownFlags.length, maxBlocksThatFit);
+  const blockH = Math.max(1, pitch - BLOCK_GAP);
+  let out = '';
+  let ownBlocksDrawn = 0;
+  for (let i = 0; i < drawnBlocks; i++) {
+    const y = direction === 'down' ? baseY + i * pitch : baseY - (i + 1) * pitch;
+    const isOwn = ownFlags[i];
+    if (isOwn) ownBlocksDrawn++;
+    out += `<rect x="${cx - barW / 2}" y="${y}" width="${barW}" height="${blockH}" fill="${isOwn ? '#1f6b46' : fillColor}" stroke="${isOwn ? '#3ddc84' : strokeColor}" stroke-width="1"/>`;
+  }
+  const overflow = totalBlocks - drawnBlocks;
+  const labelY = direction === 'down' ? baseY + drawnBlocks * pitch + 11 : baseY - drawnBlocks * pitch - 4;
+  const overflowLabel = overflow > 0 ? `<text x="${cx}" y="${direction === 'down' ? labelY + 11 : labelY - 11}" fill="#e3a83b" font-size="8" text-anchor="middle">+${overflow} more</text>` : '';
+  const qtyLabel = `<text x="${cx}" y="${labelY}" fill="#aab2c8" font-size="9" text-anchor="middle">${totalQty.toFixed(1)}${ownBlocksDrawn > 0 ? ` (${ownBlocksDrawn} mine)` : ''}</text>`;
+  return out + qtyLabel + overflowLabel;
+}
+
+/** One depth-chart panel -- bid columns extend down from a shared zero
+ *  line, ask columns extend up, mirrored left/right by price, mid-
+ *  price/spread annotated -- the same shape as a standard LOB depth
+ *  chart (this tool's own reference image), each column now a stack of
+ *  fixed-size unit blocks rather than one continuously-scaled bar (see
+ *  `blockColumn`'s own doc comment). Hand-rolled SVG, no charting
+ *  library: this page is meant to stay a single offline file.
+ *  `isSimPanel`: only the SimExchange panel ever highlights "my own
+ *  orders" -- Cache's own row always carries an empty FIFO string
+ *  everywhere regardless (D10: Cache structurally never has this
+ *  knowledge), so this flag is redundant with the data but kept
+ *  explicit anyway, the same reasoning `venue_book_for_debug`'s own hard
+ *  gate uses: never rely on data happening to be empty when the real
+ *  invariant can be checked directly.
+ *
+ *  2026-09-18: own-order blocks now render in their *real* queue
+ *  position (`SimExchange::fifo_sequence_at`'s true, ordered FIFO --
+ *  parsed by `parseFifo`), not grouped to one end of the bar the way an
+ *  earlier, aggregate-only version of this feature did. */
+function renderChart(svg, row, isSimPanel) {
+  if (!row) {
+    setChartSize(svg, MIN_CHART_W, 320);
+    svg.innerHTML = `<text x="${MIN_CHART_W / 2}" y="160" fill="#8992ac" font-size="13" text-anchor="middle">no snapshot yet at this time</text>`;
+    return;
+  }
+  const currency = row.currency;
+  const sym = currencySymbol(currency);
+  const bids = levelsOf(row, 'bid').map((l) => ({ price: humanPrice(l.price, currency), qty: humanQty(l.qty, currency), fifo: isSimPanel ? parseFifo(l.fifo, currency) : [] }));
+  const asks = levelsOf(row, 'ask').map((l) => ({ price: humanPrice(l.price, currency), qty: humanQty(l.qty, currency), fifo: isSimPanel ? parseFifo(l.fifo, currency) : [] }));
+
+  const H = 320, padL = 46, padR = 16, padT = 20, padB = 34, midY = (H - padT - padB) / 2 + padT;
+  const allQty = [...bids.map((b) => b.qty), ...asks.map((a) => a.qty)];
+  if (bids.length + asks.length === 0) {
+    setChartSize(svg, MIN_CHART_W, H);
+    svg.innerHTML = `<text x="${MIN_CHART_W / 2}" y="160" fill="#8992ac" font-size="13" text-anchor="middle">empty book at this time</text>`;
+    return;
+  }
+
+  // Ordinal x-axis, not price-linear -- 2026-09-18, "add a scroll bar
+  // within the graph boxes, so this alignment issue never arrives." A
+  // price-linear scale compresses every label into unreadable overlap
+  // the instant the book has a real wide gap between clustered bid/ask
+  // groups (a thin moment with e.g. a Rs10 spread, while each side's own
+  // 5 levels still sit barely a tick apart) -- every level instead gets
+  // a fixed-width slot, ordered by price, so labels are always evenly
+  // spaced and never overlap no matter how wide the real spread gets.
+  // The SVG's own width grows with the number of distinct price slots
+  // and its container (`.chart-scroll`) scrolls horizontally rather
+  // than squeeze everything into a fixed box.
+  const distinctPrices = [...new Set([...bids.map((b) => b.price), ...asks.map((a) => a.price)])].sort((a, b) => a - b);
+  const slotIndex = new Map(distinctPrices.map((p, i) => [p, i]));
+  const contentW = Math.max(MIN_CHART_W, padL + padR + distinctPrices.length * SLOT_W);
+  const x = (p) => padL + (slotIndex.get(p) + 0.5) * SLOT_W;
+  const barW = Math.min(SLOT_W * 0.55, 60);
+  setChartSize(svg, contentW, H);
+
+  const maxQtyBlocks = Math.max(1, Math.round(Math.max(...allQty)));
+  const availableUp = midY - padT;
+  const availableDown = H - padB - midY;
+  const pitch = Math.min(MAX_PITCH, Math.max(MIN_PITCH, Math.min(availableUp, availableDown) / maxQtyBlocks));
+
+  // Hardcoded, not `var(--bid-fill)` etc. -- this markup is injected via
+  // `innerHTML` on an `<svg>`, and CSS custom-property resolution inside
+  // a presentation attribute set that way is not something this page can
+  // verify without a real browser (no way to click-test this build);
+  // matching the palette's literal hex values here removes that
+  // uncertainty entirely rather than leaving it unverified.
+  let bars = '';
+  for (const b of bids) {
+    bars += blockColumn(x(b.price), barW, midY, 'down', b.qty, b.fifo, pitch, availableDown, '#12303a', '#46c2d9');
+  }
+  for (const a of asks) {
+    bars += blockColumn(x(a.price), barW, midY, 'up', a.qty, a.fifo, pitch, availableUp, '#2c1615', '#e2584f');
+  }
+
+  const bestBid = bids[0], bestAsk = asks[0];
+  let mid = '';
+  if (bestBid && bestAsk) {
+    const spread = bestAsk.price - bestBid.price;
+    const midPrice = (bestBid.price + bestAsk.price) / 2;
+    // Midpoint *between the two slots* (pixel space), not `x(midPrice)`
+    // -- `midPrice` is an average, essentially never one of the actual
+    // slotted prices, so it has no slot of its own to look up. Works
+    // correctly even when the two are crossed (bestBid's slot at or past
+    // bestAsk's own, a real, momentary state -- see `depth_split`'s own
+    // doc comment) since both are always real, already-computed slots.
+    const cx = (x(bestBid.price) + x(bestAsk.price)) / 2;
+    mid = `<line x1="${cx}" y1="${padT}" x2="${cx}" y2="${H - padB}" stroke="#e3a83b" stroke-width="1" stroke-dasharray="4 3"/>
+           <text x="${cx}" y="${padT - 6}" fill="#e3a83b" font-size="10" text-anchor="middle">mid ${sym}${midPrice.toFixed(2)}</text>
+           <text x="${contentW / 2}" y="${H - 8}" fill="#8992ac" font-size="10" text-anchor="middle">spread ${sym}${spread.toFixed(2)}</text>`;
+  }
+
+  const axisLine = `<line x1="${padL}" y1="${midY}" x2="${contentW - padR}" y2="${midY}" stroke="#384062" stroke-width="1"/>`;
+  const priceLabels = distinctPrices.map((p) => `<text x="${x(p)}" y="${midY + (H - padB - midY) + 26 < H ? H - padB + 14 : H - 6}" fill="#6e7791" font-size="9" text-anchor="middle">${sym}${p.toFixed(2)}</text>`).join('');
+
+  svg.innerHTML = axisLine + bars + mid + priceLabels;
+}
+</script>
+</body>
+</html>

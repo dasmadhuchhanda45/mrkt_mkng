@@ -1,0 +1,24 @@
+# Companion to examples/three_venue_book_logger.rs: MCX CRUDEOIL + CME CRUDEOIL + DGCX DINR.
+# CME data exists for 15_09_2026, so this config is fixed to that day.
+[run]
+mode = "backtest"
+session_id = 1
+# EDIT ME if your MCX capture files live somewhere else.
+mcx_recorded_eobi_feed_directory = "/mnt/MCX_Recording_Files"
+recording_date = "15_09_2026"
+report_dir = "logs/qtrade"
+order_outbound_latency_ns = 250000
+order_inbound_latency_ns = 250000
+# 15_09_2026 or later: MCX and CME recorder clocks are raw TAI and must be converted.
+# DGCX's clock is already UTC and is never converted.
+recorder_clock_is_tai = true
+cme_recorded_feed_directory = "/mnt"
+dgcx_recorded_feed_directory = "/mnt/DGCX_Recording_Files"
+# The real DGCX_Contract has a stale expiry, so the run refuses it; this is a corrected copy
+# (one line: 1234,DINR-20260928,20260928,2,2). /tmp is cleared on reboot; recreate if missing.
+dgcx_contract_path = "/tmp/DGCX_Contract_file_qTrade/DGCX_Contract_DINR_sep2026"
+# Stop shortly after the 12:00 IST log window closes (the example logs 09:00-12:00 IST).
+max_outer_records = 82000000
+log_level = "normal"
+
+[deployment]

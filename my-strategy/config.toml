@@ -1,0 +1,34 @@
+# NSE cash market (CM) backtest, RELIANCE EQ. See ../README.md.
+[run]
+mode = "backtest"   # or "research": same engine, plus LOB recording for tools/lob_viewer/
+session_id = 1
+venue = "NSE"
+
+# One trading day, DD_MM_YYYY. Recordings on this mount start on 01_10_2025.
+# Training runs to 31_12_2025, so backtest only later days.
+recording_date = "02_01_2026"
+
+# 50.30 recordings, mounted read-only on this machine.
+nse_contract_directory = "/nas/50.30/CONTRACT"
+nse_tbt_for_cm = "/nas/50.30/NSE_CM"
+nse_broadcast_data = "/nas/Recording_Data/NSE_BroadCastRecorder"
+
+report_dir = "logs/qtrade"
+
+# Placeholder round trip (500 us), the same as the MCX setup. NSE's own has not been measured.
+order_outbound_latency_ns = 250000
+order_inbound_latency_ns = 250000
+
+# Queue position and passive fills. ("fine" is F&O only.)
+nse_fill_model = "coarse"
+
+log_level = "normal"
+
+# Short smoke-test window. Remove session_end for a full-day run.
+session_start = "09:15:00"
+session_end = "15:15:00"
+
+# brokerage_per_lot = 0.0        # for CM a "lot" is one share
+# strategy_params = "params/strategy.toml"
+
+[deployment]

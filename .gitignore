@@ -1,0 +1,9 @@
+# Python virtual environments -- rebuild with: pip install -r model/requirements.txt
+.venv/
+venv/
+
+# Python / numba bytecode caches
+__pycache__/
+*.pyc
+*.nbi
+*.nbc
