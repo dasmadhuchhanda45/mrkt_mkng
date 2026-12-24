@@ -6,7 +6,7 @@
 //! Reference: https://github.com/henryyjiang/kinetichawkes
 //! Adapted for Indian market microstructure.
 
-use qtrade::{BookChangeCause, ClientOrderId, Ctx, Depth, FillRecord, InstrumentId, Lots, OrderTicket, OrderType,
+use qtrade::{BookChangeCause, Ctx, Depth, FillRecord, InstrumentId, Lots, OrderTicket, OrderState, OrderType,
              Price, RAW_QTY_PER_LOT, Side, StartCtx, Strategy, Venue};
 use tracing::info;
 
@@ -158,7 +158,7 @@ pub struct KineticHawkesStrategy {
     session_start_ns: u64,
     halted:           bool,
     squaring_off:     bool,
-    squareoff_ticket: Option<OrderTicket>,
+    squareoff_order:  Option<OpenQuote>,
 }
 
 /// `src/main.rs` builds the strategy as `MyStrategy::new()`.
@@ -186,7 +186,7 @@ impl KineticHawkesStrategy {
             session_start_ns: 0,
             halted:           false,
             squaring_off:     false,
-            squareoff_ticket: None,
+            squareoff_order:  None,
         }
     }
 
@@ -246,10 +246,23 @@ impl KineticHawkesStrategy {
         (bid, ask)
     }
 
-    fn should_halt(&self, ctx: &Ctx) -> bool {
+    /// Net mark-to-market P&L in rupees:
+    /// cash flow + inventory × mid − transaction costs charged so far.
+    /// (QTrade's backtest never marks open positions, so ctx.pnl() alone
+    /// misses the open inventory; its gross − net is the costs charged.)
+    fn net_mtm_pnl_rs(&self, ctx: &Ctx, mid_raw: i64) -> f64 {
+        let cash_rs = self.realised_pnl_raw as f64 / WIRE_PER_RUPEE;
+        let inv_value_rs = self.inventory_lots as f64 * mid_raw as f64 / WIRE_PER_RUPEE;
+        let pnl = ctx.pnl();
+        let costs_rs = pnl.gross - pnl.net;
+        cash_rs + inv_value_rs - costs_rs
+    }
+
+    /// Loss limit only. Once breached the halt is permanent for the session.
+    /// The inventory limit is no longer a halt: it is enforced per side.
+    fn should_halt(&self, ctx: &Ctx, mid_raw: i64) -> bool {
         if self.halted { return true; }
-        if self.inventory_lots.abs() >= self.params.max_inventory { return true; }
-        ctx.pnl().gross < -self.params.daily_loss_limit_rs
+        self.net_mtm_pnl_rs(ctx, mid_raw) < -self.params.daily_loss_limit_rs
     }
 
     fn ist_hm(utc_ns: u64) -> (u64, u64) {
@@ -266,14 +279,89 @@ impl KineticHawkesStrategy {
         (h == 9 && m >= 15) || (h >= 10 && h <= 14) || (h == 15 && m < 30)
     }
 
-    // Squareoff window: 15:15 – 15:30
+    // Squareoff window: 15:10 onward. Continuous trading for RELIANCE ends at
+    // 15:15 (closing-auction stock) and config session_end is 15:15, so a
+    // 15:15 start would never get a book update.
     fn is_squareoff_time(t_ns: u64) -> bool {
         let (h, m) = Self::ist_hm(t_ns);
-        h == 15 && m >= 15
+        h == 15 && m >= 10
     }
 
-    fn order_is_live(&self, ctx: &Ctx, ticket: OrderTicket) -> bool {
-        ctx.order(ticket.id()).map_or(false, |o| !o.state.is_terminal())
+    /// Drop a tracked order only once QTrade reports it terminal
+    /// (filled / cancelled / rejected / expired). Until then it stays tracked.
+    fn release_if_done(ctx: &Ctx, slot: &mut Option<OpenQuote>) {
+        if let Some(q) = slot.as_ref() {
+            let done = ctx.order(q.ticket.id()).map_or(true, |o| o.state.is_terminal());
+            if done { *slot = None; }
+        }
+    }
+
+    /// Unfilled quantity (lots) still working on a tracked order.
+    fn leaves_lots(ctx: &Ctx, slot: &Option<OpenQuote>) -> i64 {
+        slot.as_ref()
+            .and_then(|q| ctx.order(q.ticket.id()))
+            .map_or(0, |o| (o.leaves_qty.raw() / RAW_QTY_PER_LOT) as i64)
+    }
+
+    /// Send a cancel only once, and only for an order resting at the venue.
+    /// PendingCancel = cancel already in flight; Submitted = not acked yet
+    /// (QTrade ignores the cancel but still counts it as a request).
+    fn cancel_once(ctx: &mut Ctx, ticket: OrderTicket) {
+        let resting = ctx.order(ticket.id()).map_or(false, |o| matches!(
+            o.state,
+            OrderState::Accepted | OrderState::PartiallyFilled | OrderState::PendingUpdate
+        ));
+        if resting { let _ = ctx.cancel(ticket); }
+    }
+
+    /// Square-off / post-halt unwind.
+    /// 1. Cancel every market-making quote and wait until each is terminal.
+    /// 2. Then work one closing order for exactly |inventory| at the best
+    ///    executable price (best bid to sell, best ask to buy).
+    /// 3. If it is still working and that price moves, cancel it, wait for the
+    ///    cancel, and resubmit at the new price for the remaining inventory.
+    /// The closing qty is never more than |inventory|, so the position is never reversed.
+    fn flatten(&mut self, ctx: &mut Ctx, instrument: InstrumentId,
+               bid_raw: i64, ask_raw: i64, tick_raw: i64) {
+        // Step 1
+        if let Some(q) = self.bid_quote.as_ref() { Self::cancel_once(ctx, q.ticket); }
+        if let Some(q) = self.ask_quote.as_ref() { Self::cancel_once(ctx, q.ticket); }
+        if self.bid_quote.is_some() || self.ask_quote.is_some() {
+            return; // wait for cancel confirmations (a late fill changes inventory)
+        }
+
+        let inv = self.inventory_lots;
+        let (side, exec_price) = if inv > 0 {
+            (Side::Sell, (bid_raw / tick_raw) * tick_raw)
+        } else {
+            (Side::Buy, ((ask_raw + tick_raw - 1) / tick_raw) * tick_raw)
+        };
+
+        // Step 3: manage a working closing order
+        if let Some(sq) = self.squareoff_order.as_ref() {
+            let ticket = sq.ticket;
+            let (o_side, leaves) = ctx.order(ticket.id())
+                .map_or((side, 0), |o| (o.side, (o.leaves_qty.raw() / RAW_QTY_PER_LOT) as i64));
+            let wrong_side = inv == 0 || o_side != side;
+            let too_big    = leaves > inv.abs();
+            let repriced   = sq.price_raw != exec_price;
+            if wrong_side || too_big || repriced {
+                Self::cancel_once(ctx, ticket);
+            }
+            return; // keep tracking until terminal
+        }
+
+        // Step 2: no closing order working
+        if inv == 0 { return; }
+        if let Ok(ticket) = ctx.submit(
+            instrument, side,
+            OrderType::LimitDay(Price::inr(exec_price)),
+            Lots(inv.abs()),
+        ) {
+            info!("SQUAREOFF {:?} {} @ Rs{:.2}  inv_before={}",
+                side, inv.abs(), exec_price as f64 / WIRE_PER_RUPEE, inv);
+            self.squareoff_order = Some(OpenQuote { price_raw: exec_price, ticket });
+        }
     }
 }
 
@@ -296,124 +384,121 @@ impl Strategy for KineticHawkesStrategy {
         info!("KineticHawkes: subscribed {} {} id={:?}", self.symbol, self.series, id);
     }
 
+
+
+    // on_book() is a callback function that QTrade calls when it delivers a market order book update. 
+    // The strategy uses this function to observe the market, update volatility and make trading decisions.
     fn on_book(&mut self, ctx: &mut Ctx, instrument: InstrumentId,
                _seq: u64, packet_ts: u64) {
-        if self.instrument != Some(instrument) { return; }
-        if !Self::in_session(packet_ts) { return; }
+        if self.instrument != Some(instrument) { return; } //Ignore instrument other than reliance
+        if !Self::in_session(packet_ts) { return; } // Ignore updates outside of NSE trading hours (09:15 – 15:30 IST)
 
+        // fetch the best bid and ask from order book.
         let Some(book) = ctx.book(instrument) else { return };
         let Some(bid_level) = book.best_bid() else { return };
         let Some(ask_level) = book.best_ask() else { return };
+        // If either is unavailable or the order book is crossed or locked, skip the update.
         if bid_level.price >= ask_level.price { return; }
 
+        // Calculate the mid price
         let bid_raw = bid_level.price.raw() as i64;
         let ask_raw = ask_level.price.raw() as i64;
         let mid_raw = (bid_raw + ask_raw) / 2;
 
+
+        // Fetch the tick size for the instrument from reference data. If unavailable, use a default tick size.
         let tick_raw = ctx.refdata()
             .get(instrument)
             .map(|i| i.tick_size.raw() as i64)
             .unwrap_or(DEFAULT_TICK_WIRE)
             .max(DEFAULT_TICK_WIRE);
 
+
+        // Store the timestamp of the first valid order book update. This is later used to calculate the remaining
+        // trading time, T-t, for Avellanda-Stoikov model. 
+
         if !self.session_started {
             self.session_start_ns = packet_ts;
             self.session_started = true;
         }
 
+        // Convert the mid price to paise and store it with the time stamp in 
+        // rolling window for volatility calculation. 
+        // The volatility model is uses the latest 200 observations to estimate volatility
+
         let mid_paise = mid_raw as f64 / WIRE_PER_PAISE;
         self.vol.push(mid_paise, packet_ts);
 
-        // ── end-of-day squareoff (15:15 – 15:30 IST) ────────────────────────────
-        if Self::is_squareoff_time(packet_ts) {
+
+        // ── end-of-day squareoff (from 15:10 IST) ───────────────────────────────
+        if Self::is_squareoff_time(packet_ts) && !self.squaring_off {
             self.squaring_off = true;
+            info!("SQUAREOFF window started  inv={}", self.inventory_lots);
         }
 
-        if self.squaring_off {
-            // Cancel all resting market-making quotes
-            if let Some(bq) = self.bid_quote.take() {
-                if self.order_is_live(ctx, bq.ticket) { let _ = ctx.cancel(bq.ticket); }
-            }
-            if let Some(aq) = self.ask_quote.take() {
-                if self.order_is_live(ctx, aq.ticket) { let _ = ctx.cancel(aq.ticket); }
-            }
-            // Submit aggressive unwind orders 1 lot at a time until flat
-            if self.inventory_lots != 0 {
-                if let Some(sq) = self.squareoff_ticket {
-                    if !self.order_is_live(ctx, sq) {
-                        self.squareoff_ticket = None;
-                    }
-                }
-                if self.squareoff_ticket.is_none() {
-                    let (side, price_raw) = if self.inventory_lots > 0 {
-                        // Long → aggressive sell at best bid
-                        (Side::Sell, (bid_raw / tick_raw) * tick_raw)
-                    } else {
-                        // Short → aggressive buy at best ask
-                        (Side::Buy, ((ask_raw + tick_raw - 1) / tick_raw) * tick_raw)
-                    };
-                    if let Ok(ticket) = ctx.submit(
-                        instrument, side,
-                        OrderType::LimitDay(Price::inr(price_raw)),
-                        Lots(self.params.order_lots),
-                    ) {
-                        info!("SQUAREOFF {:?} @ {:.4}  inv_before={}",
-                            side, price_raw as f64 / WIRE_PER_PAISE, self.inventory_lots);
-                        self.squareoff_ticket = Some(ticket);
-                    }
-                }
-            }
-            return;
+        // ── loss check: net mark-to-market; breach = permanent halt ─────────────
+        if !self.halted && self.should_halt(ctx, mid_raw) {
+            self.halted = true;
+            info!("HALT: net MTM pnl Rs{:.2} below -Rs{:.2}; stop quoting and flatten  inv={}",
+                self.net_mtm_pnl_rs(ctx, mid_raw), self.params.daily_loss_limit_rs, self.inventory_lots);
         }
 
-        // ── halt check ──────────────────────────────────────────────────────────
-        if self.should_halt(ctx) {
-            if let Some(bq) = self.bid_quote.take() {
-                if self.order_is_live(ctx, bq.ticket) { let _ = ctx.cancel(bq.ticket); }
-            }
-            if let Some(aq) = self.ask_quote.take() {
-                if self.order_is_live(ctx, aq.ticket) { let _ = ctx.cancel(aq.ticket); }
-            }
+        // Keep tracked orders until QTrade reports them terminal.
+        Self::release_if_done(ctx, &mut self.bid_quote);
+        Self::release_if_done(ctx, &mut self.ask_quote);
+        Self::release_if_done(ctx, &mut self.squareoff_order);
+
+        if self.squaring_off || self.halted {
+            self.flatten(ctx, instrument, bid_raw, ask_raw, tick_raw);
             return;
         }
 
         let (desired_bid, desired_ask) = self.compute_quotes(mid_raw, packet_ts, tick_raw);
+        let max_inv = self.params.max_inventory;
 
         // ── manage bid ──────────────────────────────────────────────────────────
-        if let Some(ref bq) = self.bid_quote {
-            if !self.order_is_live(ctx, bq.ticket) {
-                self.bid_quote = None;
-            } else if (bq.price_raw - desired_bid).abs() >= tick_raw {
-                let ticket = bq.ticket;
-                let _ = ctx.cancel(ticket);
+        // Worst case long = inventory + unfilled bid qty; must stay <= max_inventory.
+        if let Some(bq) = self.bid_quote.as_ref() {
+            let ticket = bq.ticket;
+            let leaves = Self::leaves_lots(ctx, &self.bid_quote);
+            let off_price = (bq.price_raw - desired_bid).abs() >= tick_raw;
+            let over_limit = self.inventory_lots + leaves > max_inv;
+            if off_price || over_limit {
+                Self::cancel_once(ctx, ticket);   // stays tracked until terminal
             }
-        }
-        if self.bid_quote.is_none() && self.inventory_lots < self.params.max_inventory {
-            if let Ok(ticket) = ctx.submit(
-                instrument, Side::Buy,
-                OrderType::LimitDay(Price::inr(desired_bid)),
-                Lots(self.params.order_lots),
-            ) {
-                self.bid_quote = Some(OpenQuote { price_raw: desired_bid, ticket });
+        } else {
+            let qty = self.params.order_lots.min(max_inv - self.inventory_lots);
+            if qty > 0 {
+                if let Ok(ticket) = ctx.submit(
+                    instrument, Side::Buy,
+                    OrderType::LimitDay(Price::inr(desired_bid)),
+                    Lots(qty),
+                ) {
+                    self.bid_quote = Some(OpenQuote { price_raw: desired_bid, ticket });
+                }
             }
         }
 
         // ── manage ask ──────────────────────────────────────────────────────────
-        if let Some(ref aq) = self.ask_quote {
-            if !self.order_is_live(ctx, aq.ticket) {
-                self.ask_quote = None;
-            } else if (aq.price_raw - desired_ask).abs() >= tick_raw {
-                let ticket = aq.ticket;
-                let _ = ctx.cancel(ticket);
+        // Worst case short = inventory − unfilled ask qty; must stay >= −max_inventory.
+        if let Some(aq) = self.ask_quote.as_ref() {
+            let ticket = aq.ticket;
+            let leaves = Self::leaves_lots(ctx, &self.ask_quote);
+            let off_price = (aq.price_raw - desired_ask).abs() >= tick_raw;
+            let over_limit = self.inventory_lots - leaves < -max_inv;
+            if off_price || over_limit {
+                Self::cancel_once(ctx, ticket);
             }
-        }
-        if self.ask_quote.is_none() && self.inventory_lots > -self.params.max_inventory {
-            if let Ok(ticket) = ctx.submit(
-                instrument, Side::Sell,
-                OrderType::LimitDay(Price::inr(desired_ask)),
-                Lots(self.params.order_lots),
-            ) {
-                self.ask_quote = Some(OpenQuote { price_raw: desired_ask, ticket });
+        } else {
+            let qty = self.params.order_lots.min(max_inv + self.inventory_lots);
+            if qty > 0 {
+                if let Ok(ticket) = ctx.submit(
+                    instrument, Side::Sell,
+                    OrderType::LimitDay(Price::inr(desired_ask)),
+                    Lots(qty),
+                ) {
+                    self.ask_quote = Some(OpenQuote { price_raw: desired_ask, ticket });
+                }
             }
         }
     }
@@ -423,29 +508,27 @@ impl Strategy for KineticHawkesStrategy {
 
         let lots = fill.qty.raw() / RAW_QTY_PER_LOT;
         let price_raw = fill.price.raw() as i64;
-        let cid: ClientOrderId = fill.client_order_id;
 
         match fill.side {
             Side::Buy => {
                 self.inventory_lots += lots as i64;
                 self.realised_pnl_raw -= price_raw * lots as i64;
-                if self.bid_quote.as_ref().map(|q| q.ticket.id() == cid).unwrap_or(false) {
-                    self.bid_quote = None;
-                }
             }
             Side::Sell => {
                 self.inventory_lots -= lots as i64;
                 self.realised_pnl_raw += price_raw * lots as i64;
-                if self.ask_quote.as_ref().map(|q| q.ticket.id() == cid).unwrap_or(false) {
-                    self.ask_quote = None;
-                }
             }
         }
 
-        let pnl_rs = self.realised_pnl_raw as f64 / WIRE_PER_RUPEE;
-        info!("FILL {:?} {} @ {:.4}  inv={}  pnl=Rs{:.2}",
+        // Tracked quotes are released in on_book once QTrade reports them
+        // terminal, so a partial fill never drops a working remainder.
+        let cash_rs = self.realised_pnl_raw as f64 / WIRE_PER_RUPEE;
+        info!("FILL {:?} {} @ {:.4}  inv={}  cash=Rs{:.2}",
             fill.side, lots, price_raw as f64 / WIRE_PER_PAISE,
-            self.inventory_lots, pnl_rs);
+            self.inventory_lots, cash_rs);
+        if self.inventory_lots.abs() > self.params.max_inventory {
+            tracing::warn!("INVENTORY BREACH inv={} max={}", self.inventory_lots, self.params.max_inventory);
+        }
     }
 
     // on_market_event fires for order add/modify/cancel — use as Hawkes signal
